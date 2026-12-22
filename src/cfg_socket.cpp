@@ -29,6 +29,16 @@
  *                                                        language, APP > Weather > Notices and Weather units
  *                                                        (METEO_UNITS_*). For the web Flights page (which leaves
  *                                                        "Country" aside) and the web Weather page
+ *    {"cmd":"station_get"}                            -> {"t":"station","callsign":"IU1ABC","qth":"JN45ma",
+ *                                                        "qth_used":..,"src":"GPS"|"Phone"|"Locator"|"","tx":0|1}:
+ *                                                        the callsign and the locator saved, the locator in use (a GPS
+ *                                                        plugged in goes before the saved one), where the position
+ *                                                        comes from
+ *    {"cmd":"station_set","callsign":..,"qth":..}     -> the same as station_get, or {"t":"err","err":".."}: a phone
+ *    {"cmd":"station_set","lat":..,"lon":..,"acc":m}     app's. Every field optional; "qth" or "lat" and "lon", not
+ *                                                        both. From a position the locator is worked out here (6
+ *                                                        characters) and saved, and the position is the phone's for
+ *                                                        Field Ops too. Refused while transmitting
  *  The values are checked here and applied on the LVGL thread through the scheduler, as the
  *  Settings pages apply them.
  *
@@ -45,21 +55,26 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 #include <cmath>
 
 extern "C" {
     #include "band_plan.h"
     #include "cJSON.h"
+    #include "control_owner.h"
     #include "countries.h"
     #include "digi_freqs.h"
+    #include "gps.h"
     #include "i18n.h"
     #include "meteo.h"
     #include "params/params.h"
+    #include "qth/qth.h"
     #include "radio.h"
     #include "scheduler.h"
     #include "screen_idle.h"
     #include "screen_light.h"
     #include "screen_main.h"
+    #include "station.h"
     #include "theme.h"
     #include "walkie.h"
     #include "wavelog_cat.h"
@@ -562,6 +577,134 @@ static const char *pos_get(char *out, size_t size, int *l) {
     return NULL;
 }
 
+/* A phone app's callsign and locator: checked on the socket's thread, applied and read back on the LVGL thread, the
+ * socket's thread waiting. An empty callsign or locator is refused, so an app with an empty field clears nothing */
+#define STATION_ACC_MAX_M 1000      /* as station_position() takes the phone's */
+
+typedef struct {
+    char        callsign[13], qth[7];       /* to set, "" leaves it */
+    bool        pos;                        /* lat, lon and acc are set */
+    double      lat, lon;
+    int         acc;
+    const char *err;
+    char        now_call[13], now_qth[7], now_used[7];      /* the answer */
+    const char *src;
+    bool        tx;
+} station_req_t;
+
+static void station_cb(void *arg) {
+    station_req_t *r = (station_req_t *)arg;
+    double         lat, lon;
+
+    r->tx = ctl_transmitting();
+    if (r->callsign[0] || r->qth[0]) {
+        if (r->tx) {
+            r->err = "The radio is transmitting";
+            return;
+        }
+        /* Only what changes is saved: an app that sends every minute does not write the card every minute */
+        if (r->callsign[0] && strcmp(r->callsign, params.callsign.x) && !station_callsign_save(r->callsign)) {
+            r->err = "Unsupported callsign";
+            return;
+        }
+        if (r->qth[0] && strcasecmp(r->qth, params.qth.x) && !station_qth_save(r->qth)) {
+            r->err = "Invalid locator";
+            return;
+        }
+        if (r->pos)
+            gps_phone_set(r->lat, r->lon, r->acc);
+    }
+    snprintf(r->now_call, sizeof(r->now_call), "%.12s", params.callsign.x);
+    snprintf(r->now_qth, sizeof(r->now_qth), "%.6s", params.qth.x);
+    snprintf(r->now_used, sizeof(r->now_used), "%s", station_qth());
+    station_position(&lat, &lon, &r->src);
+}
+
+static const char *station_parse(cJSON *req, station_req_t *r) {
+    cJSON *call = cJSON_GetObjectItemCaseSensitive(req, "callsign");
+    cJSON *qth  = cJSON_GetObjectItemCaseSensitive(req, "qth");
+    cJSON *lat  = cJSON_GetObjectItemCaseSensitive(req, "lat");
+    cJSON *lon  = cJSON_GetObjectItemCaseSensitive(req, "lon");
+    cJSON *acc  = cJSON_GetObjectItemCaseSensitive(req, "acc");
+
+    if (!call && !qth && !lat && !lon)
+        return "Nothing to set";
+    if (call) {
+        size_t n = cJSON_IsString(call) ? strlen(call->valuestring) : 0;
+        bool   letter = false, digit = false;
+
+        if (n < 3 || n >= sizeof(r->callsign))
+            return "Invalid callsign";
+        for (size_t i = 0; i < n; i++) {
+            char c = call->valuestring[i];
+            if (c >= 'a' && c <= 'z')
+                c -= 'a' - 'A';
+            letter |= c >= 'A' && c <= 'Z';
+            digit |= c >= '0' && c <= '9';
+            if (!(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') && c != '/')
+                return "Invalid callsign";
+            r->callsign[i] = c;
+        }
+        if (!letter || !digit)
+            return "Invalid callsign";
+    }
+    if (qth && (lat || lon))
+        return "A locator or a position, not both";
+    if (qth) {
+        size_t n = cJSON_IsString(qth) ? strlen(qth->valuestring) : 0;
+        if ((n != 4 && n != 6) || !qth_grid_check(qth->valuestring))
+            return "Invalid locator";
+        strcpy(r->qth, qth->valuestring);
+    }
+    if (lat || lon) {
+        char grid[9];
+
+        if (!cJSON_IsNumber(lat) || !cJSON_IsNumber(lon) || !std::isfinite(lat->valuedouble) ||
+            !std::isfinite(lon->valuedouble) || std::fabs(lat->valuedouble) > 90 || std::fabs(lon->valuedouble) > 180)
+            return "Invalid position";
+        if (acc && (!cJSON_IsNumber(acc) || !(acc->valuedouble >= 0)))
+            return "Invalid accuracy";
+        if (acc && acc->valuedouble > STATION_ACC_MAX_M)
+            return "Position too coarse";
+        r->pos = true;
+        r->lat = lat->valuedouble;
+        r->lon = lon->valuedouble;
+        r->acc = acc ? (int)std::lround(acc->valuedouble) : 0;
+        qth_pos_to_str(r->lat, r->lon, grid);
+        memcpy(r->qth, grid, 6);
+    }
+    return NULL;
+}
+
+static const char *station(cJSON *req, bool set, char *out, size_t size, int *l) {
+    station_req_t r = {};
+    const char   *err;
+    cJSON        *o;
+    char         *text;
+
+    r.src = "";
+    if (set && (err = station_parse(req, &r)))
+        return err;
+    if (!scheduler_call(station_cb, &r))
+        return "Busy, try again";
+    if (r.err)
+        return r.err;
+    o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "t", "station");
+    cJSON_AddStringToObject(o, "callsign", r.now_call);
+    cJSON_AddStringToObject(o, "qth", r.now_qth);
+    cJSON_AddStringToObject(o, "qth_used", r.now_used);
+    cJSON_AddStringToObject(o, "src", r.src);
+    cJSON_AddNumberToObject(o, "tx", r.tx);
+    text = cJSON_PrintUnformatted(o);
+    cJSON_Delete(o);
+    if (!text)
+        return "No memory";
+    *l = snprintf(out, size, "%s\n", text);
+    free(text);
+    return NULL;
+}
+
 /* The answer to one request line */
 static int handle_line(const char *line, char *out, size_t size) {
     cJSON      *req  = cJSON_Parse(line);
@@ -593,6 +736,10 @@ static int handle_line(const char *line, char *out, size_t size) {
         err = tune(req);
     } else if (!strcmp(name->valuestring, "pos_get")) {
         err = pos_get(out, size, &l);
+    } else if (!strcmp(name->valuestring, "station_get")) {
+        err = station(req, false, out, size, &l);
+    } else if (!strcmp(name->valuestring, "station_set")) {
+        err = station(req, true, out, size, &l);
     } else if (!strcmp(name->valuestring, "tx_ranges_read")) {
         if (!scheduler_call(tx_ranges_read_cb, NULL)) {
             err = "Busy, try again";

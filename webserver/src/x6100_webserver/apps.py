@@ -12,6 +12,7 @@ import hashlib
 import io
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -3248,6 +3249,46 @@ def display_set():
     if reply.get("t") != "ok":
         return api_error(409, reply.get("err", "Rejected by the radio"))
     return {"status": "OK"}
+
+
+# The callsign and the locator, for an app on a phone: GET reads them, POST sets what it is sent ("callsign", and "qth"
+# or the phone's "lat", "lon" and "acc" in metres, from which the radio works the locator out). The GUI checks and
+# saves (src/cfg_socket.cpp station_set). Like the other settings here it has no login: the radio's own network only
+
+STATION_KEYS = ("callsign", "qth", "lat", "lon", "acc")
+
+
+def station_reply(reply):
+    if reply is None:
+        return api_error(503, "Radio GUI not reachable")
+    if reply.get("t") != "station":
+        err = reply.get("err", "Rejected by the radio")
+        return api_error(409 if err == "The radio is transmitting" else 503 if err.startswith("Busy") else 400, err)
+    reply.pop("t")
+    return dict(reply, status="OK")
+
+
+@app.get('/api/station')
+def station_get():
+    return station_reply(display_call({"cmd": "station_get"}))
+
+
+@app.post('/api/station')
+def station_set():
+    try:
+        data = bottle.request.json
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or not data or any(k not in STATION_KEYS for k in data):
+        return api_error(400, "Invalid request")
+    for k, v in data.items():
+        if k in ("callsign", "qth"):
+            if not isinstance(v, str) or len(v.strip()) > 16:
+                return api_error(400, f"Invalid {k}")
+        elif isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            return api_error(400, f"Invalid {k}")
+    return station_reply(display_call(dict({k: v.strip() if isinstance(v, str) else v for k, v in data.items()},
+                                           cmd="station_set")))
 
 
 # The own TX list (#247): Settings > TX Cal > TX ranges > Own list, one "from-to" a line in MHz. The file is kept
